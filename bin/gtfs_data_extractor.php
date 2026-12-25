@@ -357,118 +357,83 @@ function getStopTimes(): array
 {
     echo 'Creating service id frequency table...' . PHP_EOL;
 
-    $fileReadHandle = fopen(GTFS_CAL_DATES, 'r');
-    if (!$fileReadHandle) {
-        die(GTFS_CAL_DATES . ' could not be opened!');
-    }
-
-    // skip the first line (csv header)
-    fgets($fileReadHandle);
-
-    // Create the frequency table.
+    // The number of days each service runs.
     $serviceFrequency = [];
     // The dates we've handled.
     $isDateHandled = [];
-    while (($line = fgets($fileReadHandle)) !== false) {
-        /*
-         * File format:
-         * service_id,date,exception_type
-         */
-        $parts = explode(',', $line);
-        // Get service ID.
-        $serviceId = $parts[0];
-        $date = $parts[1];
-        // Increase frequency.
-        if (isset($serviceFrequency[$serviceId])) {
-            $serviceFrequency[$serviceId]++;
-        } else {
-            // Set initial value if key isn't added yet.
-            $serviceFrequency[$serviceId] = 1;
+    foreach (readGTFSRows(GTFS_CAL_DATES) as $row) {
+        // exception_type 2 takes a service away from a date instead of adding it.
+        if ($row['exception_type'] != 1) {
+            continue;
         }
-        $isDateHandled[$date] = 1;
+        $serviceId = $row['service_id'];
+        $serviceFrequency[$serviceId] = ($serviceFrequency[$serviceId] ?? 0) + 1;
+        $isDateHandled[$row['date']] = 1;
     }
-    // Close this handle. Important!
-    fclose($fileReadHandle);
 
     // We don't need this file anymore. Cleanup.
     unlink(GTFS_CAL_DATES);
 
     // Use the calender frequencies to calculate the frequency of each trip
     echo 'Creating trip id frequency table...' . PHP_EOL;
-    $fileReadHandle = fopen(GTFS_TRIPS, 'r');
-    if (!$fileReadHandle) {
-        die(GTFS_TRIPS . ' could not be opened!');
-    }
-
-    // skip the first line (csv header)
-    fgets($fileReadHandle);
-
-    // Create the frequency table containing each trips frequency..
     $tripFrequencies = [];
-
-    while (($line = fgets($fileReadHandle)) !== false) {
-        /*
-         * File format:
-         * route_id,service_id,trip_id
-         */
-        // Get service ID.
-        $parts = explode(',', $line);
-        $serviceId = $parts[1];
-        $tripId = trim($parts[2]);
-
-        // Set frequency, which is the same as the service frequency.
-        $tripFrequencies[$tripId] = $serviceFrequency[$serviceId];
+    foreach (readGTFSRows(GTFS_TRIPS) as $row) {
+        // A trip runs as often as its service does.
+        $tripFrequencies[$row['trip_id']] = $serviceFrequency[$row['service_id']] ?? 0;
     }
-    // Close this handle. Important!
-    fclose($fileReadHandle);
 
     // We don't need this file anymore. Cleanup.
     unlink(GTFS_TRIPS);
 
-    // Use the
     echo 'Creating frequency table...' . PHP_EOL;
-    $fileReadHandle = fopen(GTFS_STOP_TIMES, 'r');
-    if (!$fileReadHandle) {
-        die('GTFS stop times file could not be opened!');
-    }
-
-    // skip the first line (csv header)
-    fgets($fileReadHandle);
-
-    // Create the frequency table.
     $stopFrequencies = [];
-
-    while (($line = fgets($fileReadHandle)) !== false) {
-        /*
-         * File format:
-         * trip_id,arrival_time,departure_time,stop_id,stop_sequence
-         * 88____:046::8821402:8400526:3:650:20181208,6:43:00,6:43:00,8821402,1,,0,1,
-         */
-        $parts = explode(',', $line);
-        // Get stop ID.
-        $uri = IRAIL_STATION_BASE_URI . $parts[3];
-
-        $tripId = $parts[0];
-        // The amount of time this trip is made.
-        $tripFrequency = $tripFrequencies[$tripId];
-        // Increase frequency.
-        if (isset($stopFrequencies[$uri])) {
-            $stopFrequencies[$uri] += $tripFrequency;
-        } else {
-            // Set initial value if key isn't added yet.
-            $stopFrequencies[$uri] = $tripFrequency;
+    foreach (readGTFSRows(GTFS_STOP_TIMES) as $row) {
+        // A train that lets nobody on or off only passes: the feed lists border points
+        // this way, and has listed the stations a train runs through this way before.
+        if ($row['pickup_type'] == 1 && $row['drop_off_type'] == 1) {
+            continue;
         }
-    }
-    // Close this handle. Important!
-    fclose($fileReadHandle);
-    unlink(GTFS_STOP_TIMES);
 
+        // Stop ids look like gs:nmbssncb:8811304_2, a station's UIC code and a platform.
+        if (!preg_match('/\d{7}/', $row['stop_id'], $uicCode)) {
+            continue;
+        }
+        $uri = IRAIL_STATION_BASE_URI . $uicCode[0];
+
+        // The amount of time this trip is made.
+        $tripFrequency = $tripFrequencies[$row['trip_id']] ?? 0;
+        $stopFrequencies[$uri] = ($stopFrequencies[$uri] ?? 0) + $tripFrequency;
+    }
+    unlink(GTFS_STOP_TIMES);
 
     // Get the number of days that were handled. We need this to calculate the average later on.
     $handledDaysCount = count($isDateHandled);
 
-
     return [$handledDaysCount, $stopFrequencies];
+}
+
+/**
+ * Read a GTFS file row by row, each row keyed by the column names in the file's header,
+ * so that the order of the columns does not matter. The files are too large to load whole.
+ * @param string $path
+ * @return Generator
+ */
+function readGTFSRows(string $path): Generator
+{
+    $fileReadHandle = fopen($path, 'r');
+    if (!$fileReadHandle) {
+        die($path . ' could not be opened!');
+    }
+
+    $headers = array_map('trim', fgetcsv($fileReadHandle, null, ',', '"', ''));
+    while (($fields = fgetcsv($fileReadHandle, null, ',', '"', '')) !== false) {
+        if (count($fields) === count($headers)) {
+            yield array_combine($headers, $fields);
+        }
+    }
+
+    // Close this handle. Important!
+    fclose($fileReadHandle);
 }
 
 /**
